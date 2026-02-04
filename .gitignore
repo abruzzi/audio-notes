@@ -1,0 +1,4 @@
+*.WAV
+.DS_Store
+transcribed
+out

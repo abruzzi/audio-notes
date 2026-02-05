@@ -254,7 +254,13 @@ def main():
         "--chunk-size",
         type=int,
         default=2500,
-        help="For long transcripts: edit in segments of this many chars (0=disable). Smaller = more consistent formatting. Default 2500.",
+        help="For long transcripts: split into segments of this many chars, edit each with same prompt, then combine (0=disable). Default 2500.",
+    )
+    parser.add_argument(
+        "--max-predict-per-chunk",
+        type=int,
+        default=3200,
+        help="When chunking: max tokens to generate per chunk (limits output length per segment). Default 3200.",
     )
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--debug", action="store_true")
@@ -296,24 +302,18 @@ def main():
 
     if use_chunks:
         chunks = split_into_chunks(raw_text, chunk_size)
-        eprint(f"[info] editing {input_path.name} in {len(chunks)} chunks (chunk_size={chunk_size})...")
+        max_predict_chunk = args.max_predict_per_chunk
+        eprint(f"[info] editing {input_path.name} in {len(chunks)} chunks (chunk_size={chunk_size}, max_predict_per_chunk={max_predict_chunk})...")
 
-        segment_note = (
-            "你正在处理长转录的一个分段。要求：\n"
-            "- 为每一句补全标点（。，、？等），严禁整段无标点。\n"
-            "- 必须分段：每段仅2–4句，段与段之间空一行；严禁输出超过5句的长段。\n"
-            "- 只输出本段整理后的正文，不要标题、说明、总结，不要提及“本段/分段/上下文”。\n\n"
-        )
+        # Same prompt for every chunk; one line so model knows to output only this segment.
+        segment_note = "以下是长转录中的一段。只输出本段整理结果，不要总结或连接上下文。\n\n"
 
         body_parts: list[str] = []
         for i, seg in enumerate(chunks):
-            if args.debug:
-                eprint(f"[info] chunk {i+1}/{len(chunks)} ({len(seg)} chars)")
-
+            eprint(f"[info] chunk {i + 1}/{len(chunks)} ({len(seg)} chars)")
             p_edit = segment_note + edit_tmpl.format(transcript=seg)
-
-            # Editing usually outputs about the same length; allow a little headroom.
-            num_predict = max(1200, min(int(len(seg) * 1.2) + 400, 4096))
+            # Limit output length per chunk so no runaway long output.
+            num_predict = min(max(1200, int(len(seg) * 1.2) + 400), max_predict_chunk)
 
             edited_raw = call_ollama(
                 url=DEFAULT_OLLAMA_URL,

@@ -29,6 +29,9 @@ POLL_SECONDS = 10
 # 你的 txt -> md 脚本
 MD_SCRIPT = Path("~/icodeit/ideas/audio-notes/scripts/process_transcript.py").expanduser()
 OLLAMA_MODEL = "qwen2.5:latest"
+# 长转录分块参数（传给 process_transcript）
+CHUNK_SIZE = 2500
+MAX_PREDICT_PER_CHUNK = 3200
 
 # faster-whisper
 WHISPER_MODEL_SIZE = "medium"
@@ -246,8 +249,9 @@ def run_md_script(transcript_txt: Path, outdir: Path, prefix: str) -> Path:
         str(MD_SCRIPT),
         "-i", str(transcript_txt),
         "-o", str(outdir),
-        "--prefix", prefix,
         "-m", OLLAMA_MODEL,
+        "--chunk-size", str(CHUNK_SIZE),
+        "--max-predict-per-chunk", str(MAX_PREDICT_PER_CHUNK),
     ]
     subprocess.run(cmd, check=True)
     return outdir / f"{prefix}.md"

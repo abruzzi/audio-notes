@@ -2,10 +2,13 @@
 # -*- coding: utf-8 -*-
 
 import hashlib
+import json
+import os
 import sqlite3
 import subprocess
 import sys
 import time
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +43,14 @@ WHISPER_DEVICE = "auto"
 WHISPER_COMPUTE_TYPE = "auto"
 _WHISPER_MODEL = None  # lazy-loaded singleton
 
+# Notifications: Mac banner (osascript). Set False to get only phone (ntfy) notifications.
+NOTIFY_ENABLED = True
+RESTART_ON_LOOP_ERROR = True  # restart script after a main-loop exception
+
+# Push to phone via ntfy (https://ntfy.sh). Subscribe to NOTIFY_NTFY_TOPIC in the ntfy app.
+NOTIFY_PUSH = os.environ.get("NOTIFY_PUSH", "ntfy")  # "ntfy" or "" to disable
+NOTIFY_NTFY_TOPIC = os.environ.get("NOTIFY_NTFY_TOPIC", "whisper").strip() or "whisper"
+
 
 # =========================
 # Types
@@ -58,6 +69,49 @@ class Row:
 # =========================
 # Helpers
 # =========================
+
+
+def _notify_local(title: str, body: str) -> None:
+    """macOS only: display notification via osascript."""
+    try:
+        if sys.platform == "darwin":
+            def esc(s: str) -> str:
+                return (s or "").replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{esc(body)}" with title "{esc(title)}"'],
+                check=False,
+                timeout=5,
+                capture_output=True,
+            )
+    except Exception:
+        pass
+
+
+def _notify_push_ntfy(title: str, body: str) -> None:
+    """Send to ntfy.sh (iOS/Android). Subscribe to NOTIFY_NTFY_TOPIC in ntfy app."""
+    topic = (NOTIFY_NTFY_TOPIC or "whisper").strip() or "whisper"
+    try:
+        url = f"https://ntfy.sh/{topic}"
+        payload = json.dumps({"title": (title or "").strip(), "message": (body or "").strip()}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as _:
+            pass
+    except Exception:
+        pass
+
+
+def notify(title: str, body: str) -> None:
+    """Local notification (macOS) + optional push to phone (ntfy)."""
+    if NOTIFY_ENABLED:
+        _notify_local(title, body)
+    if (NOTIFY_PUSH or "").strip().lower() == "ntfy":
+        _notify_push_ntfy(title, body)
+
 
 def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -262,6 +316,7 @@ def process_item(conn: sqlite3.Connection, row: Row) -> None:
 
     if not wav.exists():
         db_set_status(conn, row.id, "ERROR", error="file missing")
+        notify("WavNotes: Error", f"{wav.name}: file missing")
         return
 
     prefix = make_prefix(wav, row.sha256)
@@ -292,10 +347,12 @@ def process_item(conn: sqlite3.Connection, row: Row) -> None:
         eprint(f"[md] done in {time.perf_counter() - t_md:.1f}s")
         db_set_status(conn, row.id, "DONE", markdown_path=str(md_path), error=None)
         eprint(f"[ok] {wav.name} -> {md_path.name} (total {time.perf_counter() - t0:.1f}s)")
+        notify("WavNotes: Done", f"{wav.name} → {md_path.name}")
 
     except Exception as e:
         db_set_status(conn, row.id, "ERROR", error=str(e))
         eprint(f"[err] {wav.name}: {e}")
+        notify("WavNotes: Error", f"{wav.name}: {e}")
 
 
 # =========================
@@ -331,6 +388,8 @@ def main():
     eprint(f"[md]    {MD_SCRIPT}")
     eprint(f"[model] {OLLAMA_MODEL}")
     eprint(f"[asr]   faster-whisper {WHISPER_MODEL_SIZE} lang={WHISPER_LANGUAGE}")
+    if (NOTIFY_PUSH or "").strip().lower() == "ntfy":
+        eprint(f"[push]  ntfy topic={NOTIFY_NTFY_TOPIC} (phone notifications enabled)")
 
     while True:
         try:
@@ -342,6 +401,11 @@ def main():
                 time.sleep(POLL_SECONDS)
         except Exception as loop_err:
             eprint(f"[loop err] {loop_err}")
+            notify("WavNotes: Error", str(loop_err))
+            if RESTART_ON_LOOP_ERROR:
+                eprint("[restart] re-executing in 5s...")
+                time.sleep(5)
+                os.execv(sys.executable, [sys.executable] + sys.argv)
             time.sleep(POLL_SECONDS)
 
 

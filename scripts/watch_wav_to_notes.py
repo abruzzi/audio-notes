@@ -18,16 +18,20 @@ from typing import Optional
 # Config
 # =========================
 
-# 你可以用 iCloud，也可以本地。下面用 iCloud inbox 举例：
-INBOX_DIR = Path("~/Library/Mobile Documents/com~apple~CloudDocs/AudioInbox").expanduser()
+# Inbox: WAV files to watch. Override with env INBOX_DIR.
+INBOX_DIR = Path(
+    os.environ.get("INBOX_DIR", "/Volumes/home/Backup/Audio-DJI-MIC/Walking")
+).expanduser().resolve()
 
-# 输出目录（建议也放 iCloud 便于查看）
-OUT_DIR = Path("~/Library/Mobile Documents/com~apple~CloudDocs/NotesOut").expanduser()
+# Output: where to write transcript .txt and summary .md. Override with env OUT_DIR.
+OUT_DIR = Path(
+    os.environ.get("OUT_DIR", "/Volumes/home/Documents/WalkingNotes")
+).expanduser().resolve()
 
 # sqlite 固定本地位置（不建议放 iCloud，避免同步锁/冲突）
 DB_PATH = Path("~/WavNotes/wavnotes.sqlite3").expanduser()
 
-POLL_SECONDS = 10
+POLL_SECONDS = 3600  # 1 hour
 
 # 你的 txt -> md 脚本
 MD_SCRIPT = Path("~/icodeit/ideas/audio-notes/scripts/process_transcript.py").expanduser()
@@ -50,6 +54,9 @@ RESTART_ON_LOOP_ERROR = True  # restart script after a main-loop exception
 # Push to phone via ntfy (https://ntfy.sh). Subscribe to NOTIFY_NTFY_TOPIC in the ntfy app.
 NOTIFY_PUSH = os.environ.get("NOTIFY_PUSH", "ntfy")  # "ntfy" or "" to disable
 NOTIFY_NTFY_TOPIC = os.environ.get("NOTIFY_NTFY_TOPIC", "whisper").strip() or "whisper"
+
+# If a DONE file's path now has content smaller than this, treat as iCloud eviction (don't re-queue).
+EVICTION_SIZE_THRESHOLD = 1024  # bytes
 
 
 # =========================
@@ -180,10 +187,16 @@ def db_init(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def db_upsert_new(conn: sqlite3.Connection, file_path: str, sha256_hex: str) -> None:
+def db_upsert_new(
+    conn: sqlite3.Connection,
+    file_path: str,
+    sha256_hex: str,
+    current_size: Optional[int] = None,
+) -> None:
     # 如果已经存在：
     # - sha 相同：不动
-    # - sha 不同：重置为 NEW（说明同路径文件内容变了）
+    # - sha 不同：若已是 DONE 且 current_size 很小，视为 iCloud 腾出空间后的占位，不重置
+    # - 否则：重置为 NEW（说明同路径文件内容变了）
     cur = conn.execute("SELECT sha256, status FROM items WHERE file_path = ?", (file_path,))
     row = cur.fetchone()
 
@@ -196,18 +209,22 @@ def db_upsert_new(conn: sqlite3.Connection, file_path: str, sha256_hex: str) -> 
             (file_path, sha256_hex, now_iso(), now_iso()),
         )
     else:
-        old_sha, _old_status = row
+        old_sha, old_status = row
         if old_sha != sha256_hex:
-            conn.execute(
-                """
-                UPDATE items
-                SET sha256 = ?, status = 'NEW',
-                    transcript_path = NULL, markdown_path = NULL, error = NULL,
-                    updated_at = ?
-                WHERE file_path = ?
-                """,
-                (sha256_hex, now_iso(), file_path),
-            )
+            if old_status == "DONE" and current_size is not None and current_size < EVICTION_SIZE_THRESHOLD:
+                # Likely iCloud eviction: local copy removed to save space; keep DONE.
+                pass
+            else:
+                conn.execute(
+                    """
+                    UPDATE items
+                    SET sha256 = ?, status = 'NEW',
+                        transcript_path = NULL, markdown_path = NULL, error = NULL,
+                        updated_at = ?
+                    WHERE file_path = ?
+                    """,
+                    (sha256_hex, now_iso(), file_path),
+                )
 
     conn.commit()
 
@@ -359,16 +376,32 @@ def process_item(conn: sqlite3.Connection, row: Row) -> None:
 # Main loop
 # =========================
 
-def scan_and_register(conn: sqlite3.Connection) -> None:
+def scan_and_register(
+    conn: sqlite3.Connection,
+    last_seen_sizes: dict[str, int],
+) -> None:
+    """Register WAVs in DB. Only register when file size is stable across two polls
+    (avoids processing iCloud placeholders or half-synced files multiple times)."""
     INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    current_sizes: dict[str, int] = {}
     for wav in sorted(
         p for p in INBOX_DIR.iterdir()
         if p.is_file() and p.suffix.lower() == ".wav"
     ):
         if not is_processable_wav(wav):
             continue
-        sha = sha256_file(wav)
-        db_upsert_new(conn, str(wav.resolve()), sha)
+        try:
+            size = wav.stat().st_size
+        except (OSError, FileNotFoundError):
+            continue
+        path_str = str(wav.resolve())
+        current_sizes[path_str] = size
+        # Only register when size was already seen in previous poll (stable file)
+        if last_seen_sizes.get(path_str) == size:
+            sha = sha256_file(wav)
+            db_upsert_new(conn, path_str, sha, current_size=size)
+    last_seen_sizes.clear()
+    last_seen_sizes.update(current_sizes)
 
 
 def main():
@@ -380,6 +413,7 @@ def main():
 
     conn = db_connect()
     db_init(conn)
+    last_seen_sizes: dict[str, int] = {}  # path -> size from previous poll (iCloud stability)
 
     eprint(f"[watch] {INBOX_DIR}")
     eprint(f"[out]   {OUT_DIR}")
@@ -393,7 +427,7 @@ def main():
 
     while True:
         try:
-            scan_and_register(conn)
+            scan_and_register(conn, last_seen_sizes)
             row = db_fetch_next_work(conn)
             if row:
                 process_item(conn, row)
